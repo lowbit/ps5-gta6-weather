@@ -16,6 +16,11 @@
  * or a timed transition), so missions, activities and cutscenes keep theirs. Which weather
  * each day gets stays Rockstar's schedule.
  *
+ * Scripts also leave weather pins behind: one held clear weather in free roam with no
+ * mission running, and nothing re-applied it once released. A pin held for
+ * STALE_PIN_MINUTES of running in-game time (the clock stops in menus and some activities)
+ * is released the way the game releases it: the pinned type set to -1.
+ *
  * Runs until the console reboots; idle while the game is closed.
  * Log: /data/gta6weather/log.txt
  */
@@ -34,6 +39,9 @@
 #define LOG_PATH LOG_DIR "/log.txt"
 #define POLL_SECONDS 3
 #define JUMP_MINUTES 15 /* more game time than this between two polls: a save load or a time skip */
+#ifndef STALE_PIN_MINUTES
+#define STALE_PIN_MINUTES (8 * 60) /* about 50 minutes of play; missions rarely hold a weather that long */
+#endif
 
 /* 01.002.001 eboot RVAs. */
 #define RVA_CLOCK 0xdcec6d0u
@@ -186,9 +194,39 @@ typedef struct
 {
     pid_t pid;
     int have_last, pending, idle;
-    int64_t last_minutes;
-    int32_t last_day;
+    int64_t last_minutes, pin_since;
+    int32_t last_day, pin_type;
 } Session;
+
+/* Releases a pin that stayed on for STALE_PIN_MINUTES of running game time. 1 when released. */
+static int release_stale_pin(Session *s, const Game *g, const Clock *c, int64_t minutes, int jumped, int32_t pinned,
+                             int32_t target, int32_t forced)
+{
+    if (pinned < 0 || target >= 0 || forced != 0)
+    {
+        s->pin_type = -1;
+        return 0;
+    }
+    if (pinned != s->pin_type || jumped)
+    {
+        s->pin_type = pinned;
+        s->pin_since = minutes;
+        return 0;
+    }
+    if (minutes - s->pin_since < STALE_PIN_MINUTES)
+        return 0;
+    int32_t none = -1, check = 0;
+    if (game_write(g, g->base + RVA_PINNED, &none, 4) || read_rva(g, RVA_PINNED, &check, 4) || check != -1)
+    {
+        log_line("releasing pinned weather type %d failed", pinned);
+        return 0;
+    }
+    log_line("%d %s %02d: released weather type %d, pinned for %lld in-game minutes", c->year, MONTHS[c->month], c->day,
+             pinned, (long long)(minutes - s->pin_since));
+    notify("GTA VI weather: released a weather lock a script left behind");
+    s->pin_type = -1;
+    return 1;
+}
 
 static void idle(Session *s, const char *why, const Game *g)
 {
@@ -235,11 +273,14 @@ static void poll_game(Session *s)
     if (r)
         return;
     int64_t minutes = clock_minutes(&c);
-    if (!s->have_last || minutes < s->last_minutes || minutes - s->last_minutes > JUMP_MINUTES || c.day != s->last_day)
+    int jumped = !s->have_last || minutes < s->last_minutes || minutes - s->last_minutes > JUMP_MINUTES;
+    if (jumped || c.day != s->last_day)
         s->pending = 1; /* first sight, save load or skip, or a new in-game day */
     s->have_last = 1;
     s->last_minutes = minutes;
     s->last_day = c.day;
+    if (release_stale_pin(s, &g, &c, minutes, jumped, pinned, target, forced))
+        pinned = -1;
     if (!s->pending)
         return;
     if (active[0] == want.set && active[1] == want.cycle)

@@ -15,9 +15,14 @@ patterns. Every cycle has a start day in the game data:
 | SUMMER | 29 Apr, 29 Jun |
 | AUTUMN | 7 Sep, 28 Oct |
 
-In 01.002.001 the season never moves. The game loads WINTER as its default and saves keep whatever season is
-active, so a game whose in-game date is in July still runs a WINTER cycle: clear, cloudy, light rain and mist,
-never a storm, heavy rain or hurricane.
+Two things break it in 01.002.001:
+
+1. The season never moves. The game loads WINTER as its default and saves keep whatever season is active, so a
+   game whose in-game date is in July still runs a WINTER cycle: clear, cloudy, light rain and mist, never a storm,
+   heavy rain or hurricane.
+2. Scripts lock the weather (missions, activities and menus do this on purpose) and some locks are never released.
+   One was found holding clear weather in free roam with no mission running; while a lock is on, the daily
+   schedule is ignored completely.
 
 ## What it does
 
@@ -26,7 +31,10 @@ never a storm, heavy rain or hurricane.
   whose start day is the latest on or before the in-game date, read from the game's own tables.
 - Writes what the game's own season switch writes: season, cycle, day offset 0.
 - Does nothing while a script holds the weather (missions, activities, cutscenes, menus) and acts once it lets go.
-- Only the season changes. Which weather each day gets is still Rockstar's schedule.
+- Releases a weather lock that stays on for 8 in-game hours of play (about 50 minutes; the clock stops in menus
+  and some activities), the same way the game releases one. A mission that holds its weather longer than that
+  loses it.
+- Which weather each day gets is still Rockstar's schedule.
 - Nothing on disk is changed. Your save keeps the corrected season the next time you save.
 
 ## Requirements
@@ -40,8 +48,8 @@ never a storm, heavy rain or hurricane.
 
 1. Download `gta6weather.elf` from [Releases](../../releases).
 2. Load it with Payload Manager or send it to elfldr: `nc <ps5-ip> 9021 < gta6weather.elf`.
-3. Play. A notification confirms it runs, and another one shows each season change, for example
-   `GTA VI weather: SUMMER for 27 Jul`.
+3. Play. A notification confirms it runs, and others show each season change (for example
+   `GTA VI weather: SUMMER for 27 Jul`) and each released lock.
 
 It keeps running until the console reboots, so add it to Payload Manager's autoload list if you want it every
 boot. It survives rest mode.
