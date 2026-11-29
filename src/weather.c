@@ -1,29 +1,32 @@
 /* SPDX-License-Identifier: GPL-3.0-only
  *
- * gta6weather: keeps Grand Theft Auto VI's weather season on Rockstar's own calendar.
+ * gta6weather: fixes Grand Theft Auto VI's stuck weather (01.002.001).
  *
- * GTA VI 01.002.001 picks each in-game day's weather pattern from the active cycle of the
- * active season set (WINTER, SPRING, SUMMER, AUTUMN; two cycles each). Every cycle in the
- * game data carries its start day of the year, but in practice the season never leaves the
- * WINTER default the data loader sets, and saves keep it, so a July game plays winter
- * weather (clear, cloudy, light rain, mist; no storms) for good.
+ * GTA VI picks each in-game day's weather from the active cycle of the active season set
+ * (WINTER, SPRING, SUMMER, AUTUMN; two cycles each). The season follows the story: the game
+ * keeps story progress flags, and five of them select a season and cycle (mapping found by
+ * VI-Patch's ZiZc3, TaPiOn- and idarius). In 01.002.001 the season falls back to the WINTER
+ * default the data loader sets, and saves keep whatever was active, so a game further on in
+ * the story still runs early, mild weather.
  *
- * This payload does what a season script would. When the game is first seen, after a save
- * load or time skip, and at each new in-game day, it selects the cycle whose start day is
- * the latest on or before the in-game date (wrapping around the year), read live from the
- * game's tables, and writes what the game's own season switch writes: the set and cycle
- * index and a zero day offset. It never acts while a script holds a weather (a pinned type
- * or a timed transition), so missions, activities and cutscenes keep theirs. Which weather
- * each day gets stays Rockstar's schedule.
+ * Season: when the game is first seen, after a save load, and when a new story flag appears,
+ * this selects the season the furthest flag gives and writes what the game's own season
+ * switch writes (set and cycle index, day offset 0). A season a script picks on purpose is
+ * left alone until the next load or story step.
  *
- * Scripts also leave weather pins behind: one held clear weather in free roam with no
- * mission running, and nothing re-applied it once released. A pin held for
- * STALE_PIN_MINUTES of running in-game time (the clock stops in menus and some activities)
- * is released the way the game releases it: the pinned type set to -1.
+ * Locks: scripts pin a weather type (missions, activities, menus) and some never release
+ * it; one held clear weather in free roam with no mission running. GTA never saves during a
+ * mission, so a pin is released (pinned type -1, as the game does) only when it is still on
+ * SAVE_GRACE_MINUTES of running game time after a save, or after STALE_PIN_MINUTES of
+ * running game time. The clock stops in menus and some activities, so that time does not count.
+ *
+ * Nothing happens while a script holds the weather (pinned type, timed transition or timed
+ * override). Which weather each day gets stays Rockstar's schedule.
  *
  * Runs until the console reboots; idle while the game is closed.
  * Log: /data/gta6weather/log.txt
  */
+#include <dirent.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
@@ -40,19 +43,22 @@
 #define POLL_SECONDS 3
 #define JUMP_MINUTES 15 /* more game time than this between two polls: a save load or a time skip */
 #ifndef STALE_PIN_MINUTES
-#define STALE_PIN_MINUTES (8 * 60) /* about 50 minutes of play; missions rarely hold a weather that long */
+#define STALE_PIN_MINUTES (24 * 60) /* a whole in-game day, about 2.6 hours of play */
 #endif
+#define SAVE_GRACE_MINUTES 10 /* about a minute of play after a save, for mission cleanup to finish */
 
 /* 01.002.001 eboot RVAs. */
 #define RVA_CLOCK 0xdcec6d0u
 #define RVA_DAY_OFFSET 0xd796cc0u  /* i32 days + float; the game's switch zeroes both */
 #define RVA_TARGET 0xd796d30u      /* weather type a scripted transition heads for, -1 none */
-#define RVA_FORCED 0xd796d48u
+#define RVA_HOLD_UNTIL 0xd796d48u  /* end time of a scripted weather override, 0 none */
 #define RVA_PINNED 0xd796d4cu      /* weather type a script pinned, -1 none */
 #define RVA_PATTERN_COUNT 0xd7970b0u
 #define RVA_SETS 0xd7970b8u
 #define RVA_SET_COUNT 0xd7970c0u
 #define RVA_ACTIVE 0xd7970c8u      /* u32 set index, u32 cycle index */
+#define RVA_FLAG_COUNT 0xc3546b8u  /* story flag hash set: u32 slot count, then the table pointer */
+#define RVA_FLAG_TABLE 0xc3546c0u
 
 typedef struct
 {
@@ -70,26 +76,38 @@ typedef struct
 typedef struct
 {
     uint32_t hash;
-    int32_t start; /* day of the year the cycle begins */
+    int32_t start;
     uint64_t days;
     uint16_t count, capacity;
     uint8_t rest[20];
 } CycleEntry;
 
+typedef struct
+{
+    uint32_t hash, value, extra;
+} FlagEntry;
+
 _Static_assert(sizeof(SetEntry) == 0x18, "set entry");
 _Static_assert(sizeof(CycleEntry) == 0x28, "cycle entry");
+_Static_assert(sizeof(FlagEntry) == 12, "flag entry");
 
 #define SET_COUNT 4
 #define MAX_CYCLES 8
+#define MAX_FLAG_SLOTS 65536
 
-typedef struct
+/* Story flag -> season and cycle name hashes, furthest in the story first (VI-Patch's mapping). */
+static const struct
 {
-    uint32_t set, cycle, set_hash;
-    int32_t start;
-} Season;
-
-static const char *const MONTHS[] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun",
-                                     "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
+    uint32_t flag, set, cycle;
+    const char *name;
+} STORY[] = {
+    {0x98175b29, 0x6c51f409, 0xb0f34e0c, "AUTUMN cycle 0"},
+    {0x47b03a5c, 0x91f6d955, 0xe402eeea, "SUMMER cycle 0"},
+    {0x35c1167e, 0x6a4fdbc9, 0x6f9d6d8a, "SPRING cycle 1"},
+    {0x63f7f2eb, 0x6a4fdbc9, 0x011cfbc6, "SPRING cycle 0"},
+    {0x01612dbb, 0x3eac282a, 0xd74c17e3, "WINTER cycle 1"},
+};
+#define STORY_COUNT (int)(sizeof(STORY) / sizeof(STORY[0]))
 
 static void log_line(const char *fmt, ...)
 {
@@ -112,16 +130,9 @@ static void log_line(const char *fmt, ...)
 }
 
 /* joaat of the set names; any other hash means the tables are not the ones this was built for. */
-static const char *season_name(uint32_t hash)
+static int known_season(uint32_t hash)
 {
-    switch (hash)
-    {
-    case 0x3eac282a: return "WINTER";
-    case 0x6a4fdbc9: return "SPRING";
-    case 0x91f6d955: return "SUMMER";
-    case 0x6c51f409: return "AUTUMN";
-    default: return NULL;
-    }
+    return hash == 0x3eac282a || hash == 0x6a4fdbc9 || hash == 0x91f6d955 || hash == 0x6c51f409;
 }
 
 static int read_rva(const Game *g, uint32_t rva, void *out, size_t len) { return game_read(g, g->base + rva, out, len); }
@@ -132,23 +143,47 @@ static int clock_valid(const Clock *c)
            c->minute >= 0 && c->minute < 60 && c->year > 1900 && c->year < 2600;
 }
 
-static int day_of_year(const Clock *c)
-{
-    static const int before[12] = {0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334};
-    int y = c->year, leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
-    return before[c->month] + c->day + (leap && c->month >= 2);
-}
-
 /* Monotonic for comparisons only (31-day months). */
 static int64_t clock_minutes(const Clock *c)
 {
     return (((int64_t)c->year * 12 + c->month) * 31 + c->day) * 1440 + c->hour * 60 + c->minute;
 }
 
-/* The cycle the game's data gives for the clock's date, after checking that the tables look
- * exactly as expected (four known seasons, sane cycles, active indices in range).
+/* Game time in seconds since 1970, the scale the game stores weather hold end times in
+ * (0x14eee66 writes them, 0x151f8a6 compares them). */
+static int64_t clock_seconds(const Clock *c, int32_t day_offset)
+{
+    int64_t y = c->year - (c->month < 2), m = c->month + 1, era = (y >= 0 ? y : y - 399) / 400;
+    int64_t yoe = y - era * 400, doy = (153 * (m > 2 ? m - 3 : m + 9) + 2) / 5 + c->day - 1;
+    int64_t days = era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468 + day_offset;
+    return days * 86400 + c->hour * 3600 + c->minute * 60 + c->second;
+}
+
+/* Index into STORY of the furthest story flag the game has set, STORY_COUNT when none. -1 on a read failure. */
+static int story_step(const Game *g)
+{
+    uint32_t slots;
+    uint64_t table;
+    static FlagEntry flags[MAX_FLAG_SLOTS];
+    if (read_rva(g, RVA_FLAG_COUNT, &slots, 4) || read_rva(g, RVA_FLAG_TABLE, &table, 8))
+        return -1;
+    if (!slots || !table)
+        return STORY_COUNT;
+    if (slots > MAX_FLAG_SLOTS || (slots & (slots - 1)) || !game_readable(g, table, slots * sizeof(FlagEntry)) ||
+        game_read(g, table, flags, slots * sizeof(FlagEntry)))
+        return -1;
+    int best = STORY_COUNT;
+    for (uint32_t i = 0; i < slots; i++)
+        for (int k = 0; k < best; k++)
+            if (flags[i].hash == STORY[k].flag)
+                best = k;
+    return best;
+}
+
+/* Finds set and cycle indices for STORY[step] in the game's tables, after checking that the
+ * tables look as expected (four known seasons, sane cycles, active indices in range).
  * 0 on success, -1 while the data is not loaded, -2 when the tables do not match. */
-static int expected_season(const Game *g, const Clock *c, const uint32_t active[2], Season *out)
+static int story_season(const Game *g, int step, const uint32_t active[2], uint32_t out[2])
 {
     uint64_t sets_p;
     uint16_t set_count, pattern_count;
@@ -156,17 +191,16 @@ static int expected_season(const Game *g, const Clock *c, const uint32_t active[
     if (read_rva(g, RVA_SETS, &sets_p, 8) || read_rva(g, RVA_SET_COUNT, &set_count, 2) ||
         read_rva(g, RVA_PATTERN_COUNT, &pattern_count, 2) || !set_count || !pattern_count)
         return -1; /* weather data not loaded yet */
-    if (set_count != SET_COUNT)
+    if (set_count != SET_COUNT || active[0] >= SET_COUNT)
         return -2;
     if (!game_readable(g, sets_p, sizeof(sets)) || game_read(g, sets_p, sets, sizeof(sets)))
         return -1;
-    int today = day_of_year(c), found = 0;
-    Season best = {.start = -1}, latest = {.start = -1};
+    int found = 0;
     for (uint32_t s = 0; s < SET_COUNT; s++)
     {
         CycleEntry cycles[MAX_CYCLES];
         uint16_t n = sets[s].count;
-        if (!season_name(sets[s].hash) || !n || n > MAX_CYCLES)
+        if (!known_season(sets[s].hash) || !n || n > MAX_CYCLES)
             return -2;
         if (!game_readable(g, sets[s].cycles, n * sizeof(CycleEntry)) ||
             game_read(g, sets[s].cycles, cycles, n * sizeof(CycleEntry)))
@@ -175,34 +209,80 @@ static int expected_season(const Game *g, const Clock *c, const uint32_t active[
             return -2;
         for (uint32_t i = 0; i < n; i++)
         {
-            Season here = {s, i, sets[s].hash, cycles[i].start};
-            if (cycles[i].start < 1 || cycles[i].start > 366 || !cycles[i].count || cycles[i].count > pattern_count * 4u)
+            if (!cycles[i].count || cycles[i].count > pattern_count * 4u)
                 return -2;
-            if (cycles[i].start <= today && cycles[i].start > best.start)
-                best = here, found = 1;
-            if (cycles[i].start > latest.start)
-                latest = here;
+            if (step < STORY_COUNT && sets[s].hash == STORY[step].set && cycles[i].hash == STORY[step].cycle)
+            {
+                out[0] = s;
+                out[1] = i;
+                found = 1;
+            }
         }
     }
-    if (active[0] >= SET_COUNT)
-        return -2;
-    *out = found ? best : latest; /* before the first start day, last year's final cycle still runs */
-    return 0;
+    return step < STORY_COUNT && !found ? -2 : 0;
 }
 
 typedef struct
 {
     pid_t pid;
-    int have_last, pending, idle;
-    int64_t last_minutes, pin_since;
-    int32_t last_day, pin_type;
+    int have_last, pending, idle, step, have_active;
+    uint32_t last_active[2], written[2];
+    int64_t last_minutes, pin_since, saved_at, last_save;
+    int32_t pin_type;
 } Session;
 
-/* Releases a pin that stayed on for STALE_PIN_MINUTES of running game time. 1 when released. */
-static int release_stale_pin(Session *s, const Game *g, const Clock *c, int64_t minutes, int jumped, int32_t pinned,
-                             int32_t target, int32_t forced)
+static void session_reset(Session *s, pid_t pid)
 {
-    if (pinned < 0 || target >= 0 || forced != 0)
+    memset(s, 0, sizeof(*s));
+    s->pid = pid;
+    s->step = -1;
+    s->pin_type = -1;
+    s->saved_at = -1;
+    s->last_save = -1; /* no baseline yet: saves older than the first poll do not count */
+    s->written[0] = s->written[1] = UINT32_MAX;
+}
+
+/* Newest write time of the game's save slots (sdimg_SAVEDATASARC*) across all users, 0 if none. */
+static int64_t latest_save(const char *title)
+{
+    int64_t newest = 0;
+    DIR *home = opendir("/user/home");
+    if (!home)
+        return 0;
+    for (struct dirent *u; (u = readdir(home));)
+    {
+        char dir[160], path[320];
+        if (u->d_name[0] == '.')
+            continue;
+        snprintf(dir, sizeof(dir), "/user/home/%s/savedata_prospero/%.9s", u->d_name, title);
+        DIR *d = opendir(dir);
+        if (!d)
+            continue;
+        for (struct dirent *e; (e = readdir(d));)
+        {
+            struct stat st;
+            if (strncmp(e->d_name, "sdimg_SAVEDATASARC", 18))
+                continue;
+            snprintf(path, sizeof(path), "%s/%s", dir, e->d_name);
+            if (!stat(path, &st) && st.st_mtime > newest)
+                newest = st.st_mtime;
+        }
+        closedir(d);
+    }
+    closedir(home);
+    return newest;
+}
+
+/* Releases a pin a script left behind: still on SAVE_GRACE_MINUTES after a save, or on for
+ * STALE_PIN_MINUTES, both in running game time. 1 when released. */
+static int release_stale_pin(Session *s, const Game *g, const Clock *c, int64_t minutes, int jumped, int32_t pinned,
+                             int held)
+{
+    int64_t save = latest_save(g->title);
+    int saved = s->last_save >= 0 && save > s->last_save;
+    if (save > s->last_save)
+        s->last_save = save;
+    if (pinned < 0 || held)
     {
         s->pin_type = -1;
         return 0;
@@ -211,9 +291,15 @@ static int release_stale_pin(Session *s, const Game *g, const Clock *c, int64_t 
     {
         s->pin_type = pinned;
         s->pin_since = minutes;
+        s->saved_at = saved && !jumped ? minutes : -1;
         return 0;
     }
-    if (minutes - s->pin_since < STALE_PIN_MINUTES)
+    if (saved)
+        s->saved_at = minutes; /* a save while this pin is on: no mission owns it */
+    const char *why = s->saved_at >= 0 && minutes - s->saved_at >= SAVE_GRACE_MINUTES ? "still on after a save"
+                      : minutes - s->pin_since >= STALE_PIN_MINUTES                  ? "on for a whole in-game day"
+                                                                                     : NULL;
+    if (!why)
         return 0;
     int32_t none = -1, check = 0;
     if (game_write(g, g->base + RVA_PINNED, &none, 4) || read_rva(g, RVA_PINNED, &check, 4) || check != -1)
@@ -221,8 +307,8 @@ static int release_stale_pin(Session *s, const Game *g, const Clock *c, int64_t 
         log_line("releasing pinned weather type %d failed", pinned);
         return 0;
     }
-    log_line("%d %s %02d: released weather type %d, pinned for %lld in-game minutes", c->year, MONTHS[c->month], c->day,
-             pinned, (long long)(minutes - s->pin_since));
+    log_line("%d-%02d-%02d %02d:%02d: released weather type %d (%s), pinned for %lld in-game minutes", c->year,
+             c->month + 1, c->day, c->hour, c->minute, pinned, why, (long long)(minutes - s->pin_since));
     notify("GTA VI weather: released a weather lock a script left behind");
     s->pin_type = -1;
     return 1;
@@ -244,14 +330,12 @@ static void poll_game(Session *s)
     {
         if (s->pid)
             log_line("GTA VI closed");
-        memset(s, 0, sizeof(*s));
+        session_reset(s, 0);
         return;
     }
     if (g.pid != s->pid)
     {
-        memset(s, 0, sizeof(*s));
-        s->pid = g.pid;
-        s->pending = 1;
+        session_reset(s, g.pid);
         log_line("GTA VI running: %s %s, pid %d", g.title, g.version, (int)g.pid);
     }
     if (s->idle)
@@ -261,47 +345,76 @@ static void poll_game(Session *s)
     if (g.size < RVA_CLOCK + sizeof(Clock))
         return idle(s, "game executable is not the expected one", &g);
     Clock c;
-    Season want;
-    uint32_t active[2];
-    int32_t pinned, target, forced;
+    uint32_t active[2], want[2] = {0, 0};
+    int32_t pinned, target, hold_until, day_offset;
     if (read_rva(&g, RVA_CLOCK, &c, sizeof(c)) || !clock_valid(&c) || read_rva(&g, RVA_ACTIVE, active, sizeof(active)) ||
-        read_rva(&g, RVA_PINNED, &pinned, 4) || read_rva(&g, RVA_TARGET, &target, 4) || read_rva(&g, RVA_FORCED, &forced, 4))
+        read_rva(&g, RVA_PINNED, &pinned, 4) || read_rva(&g, RVA_TARGET, &target, 4) ||
+        read_rva(&g, RVA_HOLD_UNTIL, &hold_until, 4) || read_rva(&g, RVA_DAY_OFFSET, &day_offset, 4))
         return;
-    int r = expected_season(&g, &c, active, &want);
+    /* The game keeps a timed hold while its end time is not past and zeroes it after; that
+     * clean-up does not always run, so an expired hold is cleared here the same way. */
+    if (hold_until > 0 && hold_until < clock_seconds(&c, day_offset))
+    {
+        int32_t zero = 0;
+        if (!game_write(&g, g.base + RVA_HOLD_UNTIL, &zero, 4))
+        {
+            log_line("%d-%02d-%02d %02d:%02d: cleared an expired weather hold", c.year, c.month + 1, c.day, c.hour,
+                     c.minute);
+            hold_until = 0;
+        }
+    }
+    int step = story_step(&g);
+    if (step < 0)
+        return;
+    int r = story_season(&g, step, active, want);
     if (r == -2)
         return idle(s, "weather tables do not match this build", &g);
     if (r)
         return;
+
     int64_t minutes = clock_minutes(&c);
-    int jumped = !s->have_last || minutes < s->last_minutes || minutes - s->last_minutes > JUMP_MINUTES;
-    if (jumped || c.day != s->last_day)
-        s->pending = 1; /* first sight, save load or skip, or a new in-game day */
+    int jumped = s->have_last && (minutes < s->last_minutes || minutes - s->last_minutes > JUMP_MINUTES);
+    int changed = s->have_active && (active[0] != s->last_active[0] || active[1] != s->last_active[1]);
+    int ours = active[0] == s->written[0] && active[1] == s->written[1];
+    if (!s->have_last || jumped || step != s->step)
+        s->pending = 1; /* first sight, a save load or skip, or a new story step */
+    else if (changed && !ours)
+        s->pending = 0; /* a script picked this season on purpose: leave it until the next load or step */
     s->have_last = 1;
     s->last_minutes = minutes;
-    s->last_day = c.day;
-    if (release_stale_pin(s, &g, &c, minutes, jumped, pinned, target, forced))
+    s->step = step;
+    s->have_active = 1;
+    s->last_active[0] = active[0];
+    s->last_active[1] = active[1];
+
+    int held = target >= 0 || hold_until != 0;
+    if (release_stale_pin(s, &g, &c, minutes, jumped, pinned, held))
         pinned = -1;
     if (!s->pending)
         return;
-    if (active[0] == want.set && active[1] == want.cycle)
+    if (step == STORY_COUNT || (active[0] == want[0] && active[1] == want[1]))
     {
-        s->pending = 0;
+        s->pending = 0; /* no story flag yet (the default season is right), or already there */
         return;
     }
-    if (pinned >= 0 || target >= 0 || forced != 0)
+    if (pinned >= 0 || held)
         return; /* a script holds the weather: wait until it lets go */
-    uint32_t now[2] = {want.set, want.cycle}, check[2];
     uint64_t zero = 0;
-    if (game_write(&g, g.base + RVA_ACTIVE, now, sizeof(now)) || game_write(&g, g.base + RVA_DAY_OFFSET, &zero, 8) ||
-        read_rva(&g, RVA_ACTIVE, check, sizeof(check)) || memcmp(now, check, sizeof(now)))
+    uint32_t check[2];
+    if (game_write(&g, g.base + RVA_ACTIVE, want, sizeof(want)) || game_write(&g, g.base + RVA_DAY_OFFSET, &zero, 8) ||
+        read_rva(&g, RVA_ACTIVE, check, sizeof(check)) || memcmp(want, check, sizeof(want)))
     {
-        log_line("switch to set %u cycle %u failed", want.set, want.cycle);
+        log_line("switch to %s failed", STORY[step].name);
         return;
     }
     s->pending = 0;
-    log_line("%d %s %02d: set %u cycle %u -> %s (set %u) cycle %u, start day %d", c.year, MONTHS[c.month], c.day,
-             active[0], active[1], season_name(want.set_hash), want.set, want.cycle, want.start);
-    notify("GTA VI weather: %s for %d %s", season_name(want.set_hash), c.day, MONTHS[c.month]);
+    s->written[0] = want[0];
+    s->written[1] = want[1];
+    s->last_active[0] = want[0];
+    s->last_active[1] = want[1];
+    log_line("%d-%02d-%02d %02d:%02d: story step %d: set %u cycle %u -> %s", c.year, c.month + 1, c.day, c.hour,
+             c.minute, STORY_COUNT - step, active[0], active[1], STORY[step].name);
+    notify("GTA VI weather: %s, as the story stands", STORY[step].name);
 }
 
 int main(void)
@@ -310,7 +423,8 @@ int main(void)
     mkdir(LOG_DIR, 0777);
     log_line("started");
     notify("GTA VI weather fix is running.");
-    Session s = {0};
+    Session s;
+    session_reset(&s, 0);
     for (;;)
     {
         poll_game(&s);
