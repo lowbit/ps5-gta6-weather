@@ -14,6 +14,7 @@
  */
 #include "rain.h"
 
+#include <stdio.h>
 #include <string.h>
 #include <unistd.h>
 
@@ -81,9 +82,18 @@ static int table_key(const Game *g, uint64_t k[4])
     return 0;
 }
 
-/* Rain level of timecycle modifier `hash` into *level (0: no modifier, or no rain var). -1 when the modifier is not
- * readable or not in the dictionary (yet). The game's reader (0x7c46960) first maps the name through a remap list
- * at 0xd797148 that is empty on 01.002.001, so that list is not followed. */
+/* Timecycle modifiers in the dictionary, -1 when not readable. Like Leonida, a plan waits until this is above 0 and
+ * the same on two polls running: the game has then finished loading them. */
+static int mods_count(const Game *g)
+{
+    uint16_t n;
+    return read_rva(g, RVA_MOD_COUNT, &n, 2) ? -1 : n;
+}
+
+/* Rain level of timecycle modifier `hash` into *level (0: no modifier, or no rain var). 1 when the modifier is in
+ * the dictionary but has no values yet, -1 when it is not readable or not in the dictionary (yet). The game's reader
+ * (0x7c46960) first maps the name through a remap list at 0xd797148 that is empty on 01.002.001, so that list is
+ * not followed. */
 static int rain_level(const Game *g, uint32_t hash, float *level)
 {
     static Param params[MAX_PARAMS];
@@ -116,7 +126,7 @@ static int rain_level(const Game *g, uint32_t hash, float *level)
         !mod || read_checked(g, mod, &head, sizeof(head)))
         return -1;
     if (!head.n)
-        return 0;
+        return 1;
     if (!head.list || head.n > MAX_PARAMS || read_checked(g, head.list, params, head.n * sizeof(Param)))
         return -1;
     for (uint32_t i = 0; i < head.n; i++)
@@ -135,8 +145,9 @@ static int record_index(uint64_t p, const uint64_t k[4])
     return p >= k[2] && at < k[3] * RECORD_SIZE && !(at % RECORD_SIZE) ? (int)(at / RECORD_SIZE) : -1;
 }
 
-/* Which types to move, from the table as it is now: their count, or -1 with the reason in *why. */
-static int plan(Rain *r, const Game *g, const uint64_t k[4], const char **why)
+/* Which types to move, from the table as it is now: their count, or -1 with the reason in *why. The first `keep`
+ * entries of the plan stay and only types not in them are added (planning again for types left out). */
+static int plan(Rain *r, const Game *g, const uint64_t k[4], int keep, const char **why)
 {
     static uint8_t types[RAIN_MAX_TYPES * TYPE_SIZE];
     static uint32_t remap[MAX_REMAP * 2];
@@ -144,7 +155,7 @@ static int plan(Rain *r, const Game *g, const uint64_t k[4], const char **why)
     uint8_t dry[MAX_RECORDS] = {0};
     uint32_t nt = (uint32_t)k[1], nr = (uint32_t)k[3], rn, name, mod, to_rain = 0, to_overcast = 0;
     uint64_t remap_p, p;
-    int rain = -1, overcast = -1, n = 0;
+    int rain = -1, overcast = -1, n = keep, empty = 0;
     if (read_checked(g, k[0], types, nt * TYPE_SIZE))
         return *why = "weather types not readable", -1;
     if (!game_readable(g, k[2], nr * RECORD_SIZE))
@@ -157,8 +168,11 @@ static int plan(Rain *r, const Game *g, const uint64_t k[4], const char **why)
             if (name == DRY[d])
                 dry[i] = 1;
     }
-    if (read_rva(g, RVA_REMAP, &rn, 4) || read_rva(g, RVA_REMAP + 4, &remap_p, 8) || !rn || rn > MAX_REMAP ||
-        !remap_p || read_checked(g, remap_p, remap, rn * 8))
+    if (read_rva(g, RVA_REMAP, &rn, 4) || read_rva(g, RVA_REMAP + 4, &remap_p, 8))
+        return *why = "weather name table not readable", -1;
+    if (!rn || !remap_p)
+        return *why = "weather name table empty", -1;
+    if (rn > MAX_REMAP || read_checked(g, remap_p, remap, rn * 8))
         return *why = "weather name table not readable", -1;
     for (uint32_t i = 0; i < rn; i++)
     {
@@ -183,12 +197,26 @@ static int plan(Rain *r, const Game *g, const uint64_t k[4], const char **why)
         memcpy(&name, types + i * TYPE_SIZE, 4);
         memcpy(&mod, types + i * TYPE_SIZE + 0xc, 4);
         memcpy(&p, types + i * TYPE_SIZE + 0x28, 8);
-        int rec = record_index(p, k);
+        int rec = record_index(p, k), known = 0;
         float lv;
         if (rec < 0 || !dry[rec])
             continue;
-        if (rain_level(g, mod, &lv))
-            return *why = "a rain modifier is not readable yet", -1;
+        for (int j = 0; j < keep && !known; j++)
+            known = (uint32_t)r->type[j] == i;
+        if (known)
+            continue;
+        int got = rain_level(g, mod, &lv);
+        if (got < 0)
+        {
+            static char text[64];
+            snprintf(text, sizeof(text), "rain modifier %08x of type %u not readable yet", mod, i);
+            return *why = text, -1;
+        }
+        if (got > 0)
+        {
+            empty++; /* modifier not filled in yet: planned again later */
+            continue;
+        }
         if (lv == 0)
             continue; /* no rain level: sunny, clouds and fog stay as they are */
         r->type[n] = (uint16_t)i;
@@ -198,27 +226,29 @@ static int plan(Rain *r, const Game *g, const uint64_t k[4], const char **why)
         level[n] = lv;
         n++;
     }
-    if (!r->logged)
-    {
-        for (int i = 0; i < n; i++)
-            log_line("Rain fix: type %u (%08x) rain %.2f: cloud record %d -> %d", r->type[i], r->name[i],
-                     (double)level[i], record_index(r->from[i], k), record_index(r->to[i], k));
+    for (int i = keep; i < n; i++)
+        log_line("Rain fix: type %u (%08x) rain %.2f: cloud record %d -> %d", r->type[i], r->name[i], (double)level[i],
+                 record_index(r->from[i], k), record_index(r->to[i], k));
+    if (!keep)
         log_line("Rain fix: %d weather types to change (RAIN record %d, OVERCAST record %d)", n, rain, overcast);
-        r->logged = 1;
-    }
+    else if (n > keep)
+        log_line("Rain fix: %d more weather types to change, %d in all", n - keep, n);
+    r->empty = empty;
     return n;
 }
 
 void rain_tick(Rain *r, const Game *g)
 {
     uint64_t key[4], now[4];
+    if (!r->said && r->off)
+        log_line("Rain fix off (%s exists)", RAIN_OFF_PATH);
+    else if (!r->said)
+        log_line("Rain fix on");
+    r->said = 1;
     if (r->off)
-    {
-        if (!r->said_off)
-            log_line("Rain fix off (%s exists)", RAIN_OFF_PATH);
-        r->said_off = 1;
         return;
-    }
+    int mods = mods_count(g), settled = mods > 0 && mods == r->mods;
+    r->mods = mods;
     if (table_key(g, key))
     {
         if (!r->nokey)
@@ -238,18 +268,47 @@ void rain_tick(Rain *r, const Game *g)
         r->bad = 0;
         return;
     }
-    if (r->n < 0)
+    if (r->n < 0 && !settled)
+    {
+        if (!r->waiting)
+            log_line("Rain fix: waiting for the timecycle modifiers to finish loading");
+        r->waiting = 1;
+        return;
+    }
+    if (r->n < 0 || (r->again && settled))
     {
         const char *why = "";
-        if (r->tries >= TRIES)
+        int keep = r->n < 0 ? 0 : r->n;
+        if (!keep && r->tries >= TRIES)
             return;
-        if ((r->n = plan(r, g, key, &why)) < 0)
+        if (!keep)
+        {
+            r->replans = 0;
+            r->plan_written = 0;
+            memset(r->done, 0, sizeof(r->done));
+        }
+        int n = plan(r, g, key, keep, &why);
+        if (n < 0 && !keep)
         {
             if (++r->tries == 1)
                 log_line("Rain fix: not ready (%s), trying again", why);
             if (r->tries == TRIES)
                 log_line("Rain fix: gave up (%s); again when the weather table changes", why);
             return;
+        }
+        if (n >= 0)
+            r->n = n; /* a failed look for the left out types keeps the plan and counts as one look */
+        r->again = 0;
+        if (r->empty)
+        {
+            if (!r->replans)
+                log_line("Rain fix: %d types on cloudless records have no modifier values yet, planning again",
+                         r->empty);
+            if (++r->replans < TRIES)
+                r->again = 1;
+            else
+                log_line("Rain fix: %d types on cloudless records still have no modifier values; left as they are",
+                         r->empty);
         }
     }
     if (table_key(g, now) || memcmp(now, key, sizeof(now)))
@@ -260,47 +319,67 @@ void rain_tick(Rain *r, const Game *g)
     }
     if (!r->n)
         return;
-    int written = 0, bad = 0;
+    int first = 0, rewritten = 0, bad = 0, failed_type = -1;
+    const char *failed = "";
     if (!game_readable(g, key[0], key[1] * TYPE_SIZE))
+    {
         bad = r->n;
+        failed = "weather types not readable";
+    }
     else
         for (int i = 0; i < r->n; i++)
         {
             uint8_t e[0x30];
             uint32_t name;
             uint64_t current, check = 0, at = key[0] + r->type[i] * (uint64_t)TYPE_SIZE;
+            const char *step = NULL;
             if (game_read(g, at, e, sizeof(e)))
+                step = "read failed";
+            else
             {
-                bad++;
+                memcpy(&name, e, 4);
+                memcpy(&current, e + 0x28, 8);
+                if (name != r->name[i])
+                {
+                    /* the types moved under the plan: plan again on the next poll */
+                    log_line("Rain fix: type %u is no longer %08x, planning again", r->type[i], r->name[i]);
+                    r->n = -1;
+                    break;
+                }
+                if (current != r->from[i])
+                    continue; /* already cloudy (written before, or by the game) */
+                if (game_write(g, at + 0x28, &r->to[i], 8))
+                    step = "write failed";
+                else if (game_read(g, at + 0x28, &check, 8) || check != r->to[i])
+                    step = "read back differs";
+            }
+            if (step)
+            {
+                if (!bad++)
+                {
+                    failed = step;
+                    failed_type = r->type[i];
+                }
                 continue;
             }
-            memcpy(&name, e, 4);
-            memcpy(&current, e + 0x28, 8);
-            if (name != r->name[i])
-            {
-                /* the types moved under the plan: plan again on the next poll */
-                log_line("Rain fix: type %u is no longer %08x, planning again", r->type[i], r->name[i]);
-                r->n = -1;
-                break;
-            }
-            if (current != r->from[i])
-                continue; /* already cloudy (written before, or by the game) */
-            if (game_write(g, at + 0x28, &r->to[i], 8) || game_read(g, at + 0x28, &check, 8) || check != r->to[i])
-            {
-                bad++;
-                continue;
-            }
-            written++;
+            if (r->done[i])
+                rewritten++;
+            else
+                first++;
+            r->done[i] = 1;
         }
     if (bad && !r->bad)
-        log_line("Rain fix: %d weather type reads or writes failed", bad);
+        log_line("Rain fix: %d weather type reads or writes failed (first: type %d, %s)", bad, failed_type, failed);
     if (bad)
         r->bad = 1;
-    if (!written)
-        return;
-    if (r->total)
-        log_line("Rain fix: weather types loaded again, %d written again", written);
-    else
-        log_line("Rain fix: %d weather types now rain (cloud record changed)", written);
-    r->total += written;
+    /* first writes on a new table after earlier ones count as the table loaded again, not as more types */
+    int again = rewritten + (!r->plan_written && r->total ? first : 0), more = first + rewritten - again;
+    if (again)
+        log_line("Rain fix: weather types loaded again, %d written again", again);
+    if (more && r->total)
+        log_line("Rain fix: %d more weather types now rain", more);
+    else if (more)
+        log_line("Rain fix: %d weather types now rain (cloud record changed)", more);
+    r->total += first + rewritten;
+    r->plan_written += first;
 }

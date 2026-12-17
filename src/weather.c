@@ -20,8 +20,9 @@
  * SAVE_GRACE_MINUTES of running game time after a save, or after STALE_PIN_MINUTES of
  * running game time. The clock stops in menus and some activities, so that time does not count.
  *
- * Nothing happens while a script holds the weather (pinned type, timed transition or timed
- * override). Which weather each day gets stays Rockstar's schedule.
+ * Season and locks are left alone while a script holds the weather (pinned type, timed transition
+ * or timed override); the Rain fix applies to scripted weather too. Which weather each day
+ * gets stays Rockstar's schedule.
  *
  * Rain: rain weather types get the cloud cover they need to rain (rain.c).
  *

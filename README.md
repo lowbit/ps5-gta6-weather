@@ -16,13 +16,14 @@ five of them select a season and cycle.
 | `0x47b03a5c` | SUMMER cycle 0 |
 | `0x98175b29` | AUTUMN cycle 0 |
 
-Three things break it in 01.002.001:
+Four things break it in 01.002.001:
 
 1. The season falls back to the WINTER default the game loads with, and saves keep whatever season is active, so
    a game further on in the story still runs early, mild weather: no storms, heavy rain or hurricanes.
 2. Scripts lock the weather to one type (missions, activities and menus do this on purpose) and some locks are
    never released. One was found holding clear weather in free roam with no mission running.
 3. Timed weather holds are not always cleared after their end time.
+4. The seasons' rain days and Shower point at cloud records without clouds, so they never rain.
 
 While a lock or hold is on, the daily schedule is ignored completely.
 
@@ -36,7 +37,8 @@ While a lock or hold is on, the daily schedule is ignored completely.
 - Holds: a timed hold whose end time has passed is cleared, as the game itself does.
 - Rain: the seasons' rain days and Shower get the cloud cover they need, so they rain again. To turn it off, create
   `/data/gta6weather/no-rain-fix` and restart the game.
-- Nothing happens while a script holds the weather. Which weather each day gets is still Rockstar's schedule.
+- Nothing happens to the season or locks while a script holds the weather; the Rain fix applies to scripted
+  weather too. Which weather each day gets is still Rockstar's schedule.
 - Nothing on disk is changed. Your save keeps the corrected season the next time you save.
 
 ## Requirements
