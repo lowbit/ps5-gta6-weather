@@ -23,6 +23,8 @@
  * Nothing happens while a script holds the weather (pinned type, timed transition or timed
  * override). Which weather each day gets stays Rockstar's schedule.
  *
+ * Rain: rain weather types get the cloud cover they need to rain (rain.c).
+ *
  * Runs until the console reboots; idle while the game is closed.
  * Log: /data/gta6weather/log.txt
  */
@@ -36,10 +38,11 @@
 #include <unistd.h>
 
 #include "game.h"
+#include "log.h"
 #include "notify.h"
+#include "rain.h"
 
-#define LOG_DIR "/data/gta6weather"
-#define LOG_PATH LOG_DIR "/log.txt"
+#define VERSION "1.2.0"
 #define POLL_SECONDS 3
 #define JUMP_MINUTES 15 /* more game time than this between two polls: a save load or a time skip */
 #ifndef STALE_PIN_MINUTES
@@ -109,7 +112,7 @@ static const struct
 };
 #define STORY_COUNT (int)(sizeof(STORY) / sizeof(STORY[0]))
 
-static void log_line(const char *fmt, ...)
+void log_line(const char *fmt, ...)
 {
     struct stat st;
     if (!stat(LOG_PATH, &st) && st.st_size > 256 * 1024)
@@ -229,6 +232,7 @@ typedef struct
     uint32_t last_active[2], written[2];
     int64_t last_minutes, pin_since, saved_at, last_save;
     int32_t pin_type;
+    Rain rain;
 } Session;
 
 static void session_reset(Session *s, pid_t pid)
@@ -240,6 +244,7 @@ static void session_reset(Session *s, pid_t pid)
     s->saved_at = -1;
     s->last_save = -1; /* no baseline yet: saves older than the first poll do not count */
     s->written[0] = s->written[1] = UINT32_MAX;
+    rain_reset(&s->rain);
 }
 
 /* Newest write time of the game's save slots (sdimg_SAVEDATASARC*) across all users, 0 if none. */
@@ -371,6 +376,7 @@ static void poll_game(Session *s)
         return idle(s, "weather tables do not match this build", &g);
     if (r)
         return;
+    rain_tick(&s->rain, &g);
 
     int64_t minutes = clock_minutes(&c);
     int jumped = s->have_last && (minutes < s->last_minutes || minutes - s->last_minutes > JUMP_MINUTES);
@@ -421,9 +427,9 @@ int main(void)
 {
     syscall(SYS_thr_set_name, -1, "gta6weather.elf");
     mkdir(LOG_DIR, 0777);
-    log_line("started");
-    notify("GTA VI weather fix is running.");
-    Session s;
+    log_line("started, version " VERSION);
+    notify("GTA VI weather fix " VERSION " is running.");
+    static Session s;
     session_reset(&s, 0);
     for (;;)
     {

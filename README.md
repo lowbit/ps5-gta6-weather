@@ -34,6 +34,8 @@ While a lock or hold is on, the daily schedule is ignored completely.
 - Locks: a lock is released only if it is still on about a minute of play after a save, or after a whole in-game
   day (about 2.6 hours of play). GTA never saves during a mission, so mission weather is never touched.
 - Holds: a timed hold whose end time has passed is cleared, as the game itself does.
+- Rain: the seasons' rain days and Shower get the cloud cover they need, so they rain again. To turn it off, create
+  `/data/gta6weather/no-rain-fix` and restart the game.
 - Nothing happens while a script holds the weather. Which weather each day gets is still Rockstar's schedule.
 - Nothing on disk is changed. Your save keeps the corrected season the next time you save.
 
@@ -56,7 +58,7 @@ boot. It survives rest mode.
 ## Notes
 
 - Game version 01.002.001 only. On any other version it shows a notification and does nothing.
-- Do not combine it with VI-Patch's "Weather fix" or "Weather fix Classic". Both set the season too.
+- Never run it with VI-Patch or Leonida: both drive the weather themselves, and Leonida has its own Rain fix.
 - Log: `/data/gta6weather/log.txt`.
 
 ## Build
