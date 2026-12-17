@@ -61,6 +61,8 @@ boot. It survives rest mode.
 
 - Game version 01.002.001 only. On any other version it shows a notification and does nothing.
 - Never run it with VI-Patch or Leonida: both drive the weather themselves, and Leonida has its own Rain fix.
+- Close Game can hang with CE-108255-1 when no close game fix runs. That is the game's own bug, not this payload;
+  use a close game fix patch next to it.
 - Log: `/data/gta6weather/log.txt`.
 
 ## Build
